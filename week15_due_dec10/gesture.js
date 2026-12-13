@@ -25,6 +25,11 @@ let pointConfirmTime = 80;
 let stopConfirmTime = 150;
 let palmConfirmTime = 350;
 
+let fistConfirmTime = 2000;
+let fistSince = null;
+let fistLocked = false;
+let fistStatus = '';
+
 function mouseDrawingActive() {
     return isDrawing && !handDrawing;
 }
@@ -90,8 +95,14 @@ async function toggleCamera() {
                 return;
             }
 
+            let now = millis();
+
+            if (now - lastHandUpdate > handUpdateTimeout) {
+                resetFist();
+            }
+
             detectedHands = results || [];
-            lastHandUpdate = millis();
+            lastHandUpdate = now;
 
             let points = detectedHands[0]?.keypoints;
 
@@ -104,7 +115,7 @@ async function toggleCamera() {
 
             if (raw !== candidateGesture) {
                 candidateGesture = raw;
-                candidateSince = millis();
+                candidateSince = now;
             }
 
             let delay = raw === 'PALM'
@@ -113,13 +124,15 @@ async function toggleCamera() {
                     ? pointConfirmTime
                     : stopConfirmTime;
 
-            if (millis() - candidateSince >= delay) {
+            if (now - candidateSince >= delay) {
                 stableGesture = raw;
 
                 if (raw !== 'PALM') {
                     palmLocked = false;
                 }
             }
+
+            updateFistGesture(raw, now);
         });
 
         button.addClass('active');
@@ -141,6 +154,12 @@ async function toggleCamera() {
     }
 }
 
+function resetFist() {
+    fistSince = null;
+    fistLocked = false;
+    fistStatus = '';
+}
+
 function resetHand() {
     if (handDrawing) {
         finishStroke();
@@ -151,6 +170,8 @@ function resetHand() {
     candidateGesture = 'NEUTRAL';
     candidateSince = millis();
     palmLocked = false;
+
+    resetFist();
 }
 
 function disableCamera() {
@@ -218,6 +239,46 @@ function fingerExtended(points, base, joint, tip) {
         dist(wrist.x, wrist.y, b.x, b.y) * 1.12;
 }
 
+function fingerCurled(points, base, joint, tip) {
+    let a = points[base];
+    let b = points[joint];
+    let c = points[tip];
+
+    let ux = a.x - b.x;
+    let uy = a.y - b.y;
+    let vx = c.x - b.x;
+    let vy = c.y - b.y;
+
+    let lengthU = sqrt(ux * ux + uy * uy);
+    let lengthV = sqrt(vx * vx + vy * vy);
+
+    if (!lengthU || !lengthV) {
+        return false;
+    }
+
+    let cosine = (ux * vx + uy * vy) /
+        (lengthU * lengthV);
+
+    let angle = degrees(
+        acos(constrain(cosine, -1, 1))
+    );
+
+    let wrist = points[0];
+
+    let tipDistance = dist(
+        wrist.x, wrist.y,
+        c.x, c.y
+    );
+
+    let jointDistance = dist(
+        wrist.x, wrist.y,
+        b.x, b.y
+    );
+
+    return angle < 125 &&
+        tipDistance < jointDistance * 1.1;
+}
+
 function classifyHand(points) {
     let index = fingerExtended(points, 5, 6, 8);
     let middle = fingerExtended(points, 9, 10, 12);
@@ -232,7 +293,76 @@ function classifyHand(points) {
         return 'PALM';
     }
 
+    let indexCurled = fingerCurled(points, 5, 6, 8);
+    let middleCurled = fingerCurled(points, 9, 10, 12);
+    let ringCurled = fingerCurled(points, 13, 14, 16);
+    let pinkyCurled = fingerCurled(points, 17, 18, 20);
+
+    if (
+        indexCurled &&
+        middleCurled &&
+        ringCurled &&
+        pinkyCurled
+    ) {
+        return 'FIST';
+    }
+
     return 'NEUTRAL';
+}
+
+function updateFistGesture(raw, now) {
+    if (raw !== 'FIST') {
+        resetFist();
+        return;
+    }
+
+    if (isPlaying || mouseDrawingActive()) {
+        fistSince = null;
+        fistStatus = '';
+        return;
+    }
+
+    if (stableGesture !== 'FIST') {
+        return;
+    }
+
+    if (handDrawing) {
+        finishStroke();
+    }
+
+    if (fistLocked) {
+        return;
+    }
+
+    if (strokes.length === 0) {
+        fistSince = null;
+        fistStatus = '';
+        return;
+    }
+
+    if (fistSince === null) {
+        fistSince = now;
+    }
+
+    let elapsed = now - fistSince;
+
+    let remaining = max(
+        0,
+        (fistConfirmTime - elapsed) / 1000
+    );
+
+    fistStatus =
+        'CLEARING · ' + remaining.toFixed(1) + 's';
+
+    if (elapsed >= fistConfirmTime) {
+        fistLocked = true;
+        fistSince = null;
+
+        clearDrawing();
+
+        fistStatus = 'CANVAS CLEARED';
+        setStatus(fistStatus);
+    }
 }
 
 function updateGestureControl() {
@@ -264,9 +394,26 @@ function updateGestureControl() {
 
         handCursorVisible = false;
 
+        fistSince = null;
+        fistStatus = '';
+
         if (stableGesture === 'PALM') {
             palmLocked = true;
         }
+
+        return;
+    }
+
+    if (candidateGesture === 'FIST') {
+        if (handDrawing) {
+            finishStroke();
+        }
+
+        handCursorVisible = false;
+
+        setStatus(
+            fistStatus || 'GESTURE · FIST'
+        );
 
         return;
     }
@@ -282,28 +429,28 @@ function updateGestureControl() {
     }
 
     let targetX = constrain(
-    map(
-        tip.x,
-        handVideo.width * 0.2,
-        handVideo.width * 0.8,
-        area.x + area.w,
-        area.x
-    ),
-    area.x,
-    area.x + area.w
-);
+        map(
+            tip.x,
+            handVideo.width * 0.2,
+            handVideo.width * 0.8,
+            area.x + area.w,
+            area.x
+        ),
+        area.x,
+        area.x + area.w
+    );
 
-let targetY = constrain(
-    map(
-        tip.y,
-        handVideo.height * 0.15,
-        handVideo.height * 0.5,
+    let targetY = constrain(
+        map(
+            tip.y,
+            handVideo.height * 0.15,
+            handVideo.height * 0.5,
+            area.y,
+            area.y + area.h
+        ),
         area.y,
         area.y + area.h
-    ),
-    area.y,
-    area.y + area.h
-);
+    );
 
     handX = handCursorVisible
         ? lerp(handX, targetX, handEasing)
@@ -453,7 +600,9 @@ function drawCameraPreview() {
                 ? '#6be6a2'
                 : stableGesture === 'PALM'
                     ? '#fbe66c'
-                    : '#8490a7'
+                    : stableGesture === 'FIST'
+                        ? '#ff9b50'
+                        : '#8490a7'
         );
 
         strokeWeight(1);
@@ -476,7 +625,12 @@ function drawCameraPreview() {
     fill('#0c101c');
     rect(x, y, w, 20);
 
-    fill('#6be6a2');
+    fill(
+        stableGesture === 'FIST'
+            ? '#ff9b50'
+            : '#6be6a2'
+    );
+
     textAlign(LEFT, CENTER);
     textSize(10);
 
@@ -485,6 +639,24 @@ function drawCameraPreview() {
         x + 8,
         y + 10
     );
+
+    if (
+        fistSince !== null &&
+        candidateGesture === 'FIST' &&
+        !fistLocked
+    ) {
+        let progress = constrain(
+            (lastHandUpdate - fistSince) / fistConfirmTime,
+            0,
+            1
+        );
+
+        fill('#394257');
+        rect(x, y + 18, w, 2);
+
+        fill('#ff9b50');
+        rect(x, y + 18, w * progress, 2);
+    }
 
     pop();
 }

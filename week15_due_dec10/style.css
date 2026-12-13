@@ -21,3 +21,7 @@ button:active { transform: scale(0.96); }
     footer { padding: 12px; flex-direction: column; }
     button { padding: 8px 10px; font-size: 9px; }
 }
+
+.instructions {
+    display: none;
+}
